@@ -64,7 +64,7 @@ docker run --rm -p 8887:8887 \
 ### Comandi Make
 
 I target Make semplificano test, build e pubblicazione dell'immagine. I valori
-predefiniti sono `IMAGE=ghcr.io/rocco/multi-ocpp` e `VERSION=latest`.
+predefiniti sono `IMAGE=ghcr.io/mardok23/multi-ocpp` e `VERSION=latest`.
 
 Esegui i test e compila l'immagine Docker per l'architettura della macchina:
 
@@ -118,3 +118,21 @@ Per rimuovere il builder Buildx creato da Make:
 ```sh
 make clean
 ```
+
+### Pubblicazione automatica su GHCR
+
+Il workflow GitHub Actions `.github/workflows/publish-image.yml` esegue i test e
+pubblica l'immagine multi-arch su `ghcr.io/mardok23/multi-ocpp` quando viene
+inviato un tag di versione SemVer. Non serve configurare un Personal Access
+Token: usa `GITHUB_TOKEN` con permesso di scrittura dei package.
+
+Per rilasciare una versione:
+
+```sh
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Il workflow pubblica i tag `1.0.0`, `1.0`, `1` e `latest`. Dopo il primo
+rilascio, rendi pubblico il package nelle impostazioni di GitHub Packages se
+vuoi consentire il pull senza autenticazione.
