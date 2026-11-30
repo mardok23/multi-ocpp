@@ -1,0 +1,7 @@
+.git
+.gitignore
+config.json
+*.test
+*.out
+Dockerfile
+.dockerignore

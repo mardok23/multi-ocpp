@@ -1,0 +1,6 @@
+# Local configuration may contain credentials.
+/config.json
+
+# Local build artifacts.
+/multi-ocpp
+/dist/

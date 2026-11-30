@@ -1,0 +1,11 @@
+{
+  "listen": ":8887",
+  "log_level": "info",
+  "upstreams": [
+    {
+      "url": "ws://central.example.com/ocpp",
+      "username": "",
+      "password": ""
+    }
+  ]
+}
