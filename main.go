@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -27,9 +28,10 @@ type Config struct {
 
 // Upstream descrive un Central System verso cui viene aperta una connessione WebSocket.
 type Upstream struct {
-	URL      string `json:"url"`
-	Username string `json:"username"`
-	Password string `json:"password"`
+	URL           string `json:"url"`
+	Username      string `json:"username"`
+	Password      string `json:"password"`
+	TLSSkipVerify bool   `json:"tls_skip_verify"`
 }
 
 // server gestisce le configurazioni e raccoglie le stanze attive, una per Charge Point.
@@ -183,6 +185,9 @@ func (s *server) handleWallbox(w http.ResponseWriter, r *http.Request) {
 		}
 		upstream.Username = strings.ReplaceAll(upstream.Username, "{charge_point_id}", id)
 		upstream.Password = strings.ReplaceAll(upstream.Password, "{charge_point_id}", id)
+		if upstream.TLSSkipVerify {
+			log.Printf("WARNING: TLS certificate verification is disabled for upstream %q; the connection is vulnerable to man-in-the-middle attacks", upstreamURL)
+		}
 		sc := &serverConnection{
 			room:   room,
 			url:    upstreamURL,
@@ -343,6 +348,12 @@ func (sc *serverConnection) dial() (*websocket.Conn, *http.Response, error) {
 	}
 	dialer := *websocket.DefaultDialer
 	dialer.Subprotocols = []string{"ocpp1.6"}
+	if sc.config.TLSSkipVerify {
+		dialer.TLSClientConfig = &tls.Config{
+			// This is an explicit per-upstream opt-out, intended only for servers with broken certificates.
+			InsecureSkipVerify: true,
+		}
+	}
 	return dialer.Dial(sc.url, header)
 }
 

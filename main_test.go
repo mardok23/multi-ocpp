@@ -1,6 +1,27 @@
 package main
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestUpstreamTLSSkipVerifyConfig(t *testing.T) {
+	var upstream Upstream
+	if err := json.Unmarshal([]byte(`{"url":"wss://example.test","tls_skip_verify":true}`), &upstream); err != nil {
+		t.Fatal(err)
+	}
+	if !upstream.TLSSkipVerify {
+		t.Fatal("expected tls_skip_verify to be enabled")
+	}
+
+	upstream = Upstream{}
+	if err := json.Unmarshal([]byte(`{"url":"wss://example.test"}`), &upstream); err != nil {
+		t.Fatal(err)
+	}
+	if upstream.TLSSkipVerify {
+		t.Fatal("expected tls_skip_verify to default to false")
+	}
+}
 
 func TestExpandChargePointURLAppendsIdentity(t *testing.T) {
 	got, err := expandChargePointURL("ws://192.168.1.15:9000", "SN102522605080250")

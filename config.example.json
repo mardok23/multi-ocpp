@@ -5,7 +5,8 @@
     {
       "url": "ws://central.example.com/ocpp",
       "username": "",
-      "password": ""
+      "password": "",
+      "tls_skip_verify": false
     }
   ]
 }

@@ -45,6 +45,21 @@ non sostituisce i backend OCPP.
 
 Gli URL degli upstream possono contenere `{charge_point_id}`. Se non lo contengono, il proxy aggiunge automaticamente `/{charge_point_id}` alla fine del path. L'identificativo può essere usato anche in username e password con il segnaposto `{charge_point_id}`.
 
+Per un upstream `wss://` è possibile impostare `"tls_skip_verify": true` per
+disabilitare la verifica del certificato TLS. Questa opzione è insicura e va
+usata solo temporaneamente per test o per server con certificati non validi:
+un intermediario potrebbe impersonare il server e intercettare anche le
+credenziali Basic Auth. Il valore predefinito è `false`.
+
+```json
+{
+  "url": "wss://central.example.com/ocpp",
+  "username": "{charge_point_id}",
+  "password": "password",
+  "tls_skip_verify": true
+}
+```
+
 ## Docker
 
 Compila un'immagine locale per la piattaforma corrente:
