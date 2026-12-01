@@ -24,6 +24,14 @@ L'indirizzo e le credenziali (HTTP Basic Auth) dei backend si impostano in
 `config.json`; il Charge Point ID può essere inserito nei loro URL e credenziali
 tramite `{charge_point_id}`.
 
+Le chiamate iniziate dai Central System verso la wallbox sono serializzate per
+Charge Point: il proxy inoltra una sola richiesta alla volta e invia la
+successiva quando riceve `CALLRESULT` o `CALLERROR`. Se la wallbox si
+disconnette prima di rispondere, il proxy segnala l'errore al Central System e
+sblocca la coda. Non è configurato un timeout per una wallbox connessa che non
+risponde: in quel caso le chiamate successive restano in attesa, evitando di
+inoltrare comandi mentre il risultato del precedente è sconosciuto.
+
 Il progetto si occupa del trasporto e dell'instradamento dei messaggi: non è un
 Central System, non interpreta le operazioni per applicare logiche di ricarica e
 non sostituisce i backend OCPP.
@@ -44,6 +52,11 @@ non sostituisce i backend OCPP.
    ```
 
 Gli URL degli upstream possono contenere `{charge_point_id}`. Se non lo contengono, il proxy aggiunge automaticamente `/{charge_point_id}` alla fine del path. L'identificativo può essere usato anche in username e password con il segnaposto `{charge_point_id}`.
+
+Il livello di logging si configura con `log_level`: `debug`, `info`, `warn` o
+`error`. Per diagnosticare il traffico OCPP usa temporaneamente `"log_level":
+"debug"`; i log includono direzione, azione e ID dei messaggi, ma non il payload
+né le credenziali.
 
 Per un upstream `wss://` è possibile impostare `"tls_skip_verify": true` per
 disabilitare la verifica del certificato TLS. Questa opzione è insicura e va

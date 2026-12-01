@@ -4,3 +4,5 @@
 # Local build artifacts.
 /multi-ocpp
 /dist/
+*.tar.gz
+*.tar

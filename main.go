@@ -7,7 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -47,6 +47,7 @@ type room struct {
 	writeMu             sync.Mutex
 	routeMu             sync.Mutex
 	serverMu            sync.Mutex
+	serverCallSlot      chan struct{}
 	pendingWallboxCalls map[string]bool               // CALL di tipo 2 già inviate dalla wallbox e in attesa di risposta.
 	pendingServerCalls  map[string]*pendingServerCall // CALL dei Central System riscritte con un ID locale.
 	servers             map[string]*serverConnection  // Connessioni verso tutti gli upstream configurati.
@@ -66,8 +67,17 @@ type serverConnection struct {
 
 // pendingServerCall collega un ID riscritto verso la wallbox alla chiamata originale ricevuta da un upstream.
 type pendingServerCall struct {
-	target     *serverConnection
-	originalID string
+	target      *serverConnection
+	originalID  string
+	action      string
+	slot        chan struct{}
+	releaseOnce sync.Once
+}
+
+func (p *pendingServerCall) release() {
+	p.releaseOnce.Do(func() {
+		<-p.slot
+	})
 }
 
 // main legge la configurazione, avvia il server HTTP e gestisce il ciclo principale del proxy.
@@ -77,19 +87,26 @@ func main() {
 
 	config, err := loadConfig(*configPath)
 	if err != nil {
-		log.Fatalf("cannot load config: %v", err)
+		slog.Error("cannot load config", "error", err)
+		os.Exit(1)
+	}
+	if err := configureLogging(config.LogLevel); err != nil {
+		slog.Error("invalid log level", "error", err)
+		os.Exit(1)
 	}
 	if len(config.Upstreams) == 0 {
-		log.Fatal("at least one upstream must be configured")
+		slog.Error("at least one upstream must be configured")
+		os.Exit(1)
 	}
 
 	s := &server{config: config}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ocpp/", s.handleWallbox)
 
-	log.Printf("multi-ocpp listening on %s", config.Listen)
+	slog.Info("multi-ocpp listening", "address", config.Listen, "log_level", config.LogLevel)
 	if err := http.ListenAndServe(config.Listen, mux); err != nil {
-		log.Fatal(err)
+		slog.Error("HTTP server stopped", "error", err)
+		os.Exit(1)
 	}
 }
 
@@ -106,7 +123,45 @@ func loadConfig(path string) (Config, error) {
 	if config.Listen == "" {
 		config.Listen = ":8887"
 	}
+	if config.LogLevel == "" {
+		config.LogLevel = "info"
+	}
 	return config, nil
+}
+
+func configureLogging(value string) error {
+	level, err := parseLogLevel(value)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+	return nil
+}
+
+func parseLogLevel(value string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "info":
+		return slog.LevelInfo, nil
+	case "debug":
+		return slog.LevelDebug, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("unsupported log level %q; use debug, info, warn, or error", value)
+	}
+}
+
+func frameAction(frame []json.RawMessage) string {
+	if len(frame) < 3 {
+		return ""
+	}
+	var action string
+	if err := json.Unmarshal(frame[2], &action); err != nil {
+		return ""
+	}
+	return action
 }
 
 // expandChargePointURL sostituisce il segnaposto oppure aggiunge automaticamente
@@ -155,13 +210,14 @@ func (s *server) handleWallbox(w http.ResponseWriter, r *http.Request) {
 
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Printf("cannot upgrade wallbox %q: %v", id, err)
+		slog.Warn("cannot upgrade wallbox connection", "charge_point_id", id, "error", err)
 		return
 	}
 
 	value, _ := s.rooms.LoadOrStore(id, &room{
 		id:                  id,
 		wallbox:             conn,
+		serverCallSlot:      make(chan struct{}, 1),
 		pendingWallboxCalls: make(map[string]bool),
 		pendingServerCalls:  make(map[string]*pendingServerCall),
 		servers:             make(map[string]*serverConnection),
@@ -174,19 +230,20 @@ func (s *server) handleWallbox(w http.ResponseWriter, r *http.Request) {
 	room.writeMu.Unlock()
 	if previousWallbox != nil && previousWallbox != conn {
 		previousWallbox.Close()
+		room.failPendingServerCalls("wallbox connection was replaced before the command completed")
 	}
 
-	log.Printf("wallbox %q connected", id)
+	slog.Info("wallbox connected", "charge_point_id", id)
 	for _, upstream := range s.config.Upstreams {
 		upstreamURL, err := expandChargePointURL(upstream.URL, id)
 		if err != nil {
-			log.Printf("invalid upstream URL %q: %v", upstream.URL, err)
+			slog.Error("invalid upstream URL", "url", upstream.URL, "error", err)
 			continue
 		}
 		upstream.Username = strings.ReplaceAll(upstream.Username, "{charge_point_id}", id)
 		upstream.Password = strings.ReplaceAll(upstream.Password, "{charge_point_id}", id)
 		if upstream.TLSSkipVerify {
-			log.Printf("WARNING: TLS certificate verification is disabled for upstream %q; the connection is vulnerable to man-in-the-middle attacks", upstreamURL)
+			slog.Warn("TLS certificate verification is disabled for upstream; connection is vulnerable to man-in-the-middle attacks", "upstream", upstreamURL)
 		}
 		sc := &serverConnection{
 			room:   room,
@@ -208,21 +265,26 @@ func (s *server) handleWallbox(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		conn.Close()
 		room.writeMu.Lock()
+		wasConnected := false
 		if room.wallbox == conn {
 			room.wallbox = nil
 			s.rooms.Delete(id)
+			wasConnected = true
 		}
 		room.writeMu.Unlock()
+		if wasConnected {
+			room.failPendingServerCalls("wallbox disconnected before the command completed")
+		}
 	}()
 
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
-			log.Printf("wallbox %q disconnected: %v", id, err)
+			slog.Info("wallbox disconnected", "charge_point_id", id, "error", err)
 			return
 		}
 		if err := room.handleWallboxMessage(data); err != nil {
-			log.Printf("wallbox %q sent invalid message: %v", id, err)
+			slog.Warn("wallbox sent invalid OCPP message", "charge_point_id", id, "error", err)
 		}
 	}
 }
@@ -249,9 +311,15 @@ func (r *room) handleWallboxMessage(data []byte) error {
 	switch messageType {
 	case 2:
 		// CALL: registra l'ID della wallbox e replica lo stesso frame verso tutti gli upstream.
+		action := frameAction(frame)
 		r.routeMu.Lock()
 		r.pendingWallboxCalls[messageID] = true
 		r.routeMu.Unlock()
+		slog.Debug("received OCPP CALL from wallbox",
+			"charge_point_id", r.id,
+			"action", action,
+			"message_id", messageID,
+		)
 		r.broadcastToServers(data)
 	case 3, 4:
 		// CALLRESULT/CALLERROR: ripristina l'ID della chiamata ricevuta dal Central System.
@@ -260,8 +328,21 @@ func (r *room) handleWallboxMessage(data []byte) error {
 		delete(r.pendingServerCalls, messageID)
 		r.routeMu.Unlock()
 		if pending == nil {
+			slog.Warn("received response from wallbox for unknown OCPP call",
+				"charge_point_id", r.id,
+				"message_id", messageID,
+				"message_type", messageType,
+			)
 			return fmt.Errorf("response for unknown message id %q", messageID)
 		}
+		slog.Debug("received OCPP response from wallbox",
+			"charge_point_id", r.id,
+			"action", pending.action,
+			"message_id", messageID,
+			"message_type", messageType,
+			"upstream", pending.target.url,
+		)
+		defer pending.release()
 		var frame []json.RawMessage
 		if err := json.Unmarshal(data, &frame); err != nil {
 			return err
@@ -271,11 +352,44 @@ func (r *room) handleWallboxMessage(data []byte) error {
 		if err != nil {
 			return err
 		}
-		pending.target.write(outData)
+		if err := pending.target.write(outData); err != nil {
+			slog.Error("cannot forward wallbox response to upstream",
+				"charge_point_id", r.id,
+				"upstream", pending.target.url,
+				"action", pending.action,
+				"error", err,
+			)
+			return err
+		}
 	default:
 		return fmt.Errorf("unsupported message type %d", messageType)
 	}
 	return nil
+}
+
+func (r *room) failPendingServerCalls(description string) {
+	r.routeMu.Lock()
+	pendingCalls := r.pendingServerCalls
+	r.pendingServerCalls = make(map[string]*pendingServerCall)
+	r.routeMu.Unlock()
+
+	for _, pending := range pendingCalls {
+		slog.Warn("failing pending OCPP command",
+			"charge_point_id", r.id,
+			"upstream", pending.target.url,
+			"action", pending.action,
+			"message_id", pending.originalID,
+			"reason", description,
+		)
+		if err := pending.target.writeCallError(
+			pending.originalID,
+			"InternalError",
+			description,
+		); err != nil {
+			slog.Error("cannot report failed command to upstream", "upstream", pending.target.url, "error", err)
+		}
+		pending.release()
+	}
 }
 
 // broadcastToServers inoltra una CALL della wallbox a tutte le connessioni upstream attualmente disponibili.
@@ -288,7 +402,7 @@ func (r *room) broadcastToServers(data []byte) {
 	r.serverMu.Unlock()
 	for _, sc := range servers {
 		if err := sc.write(data); err != nil {
-			log.Printf("cannot send OCPP call to upstream %q: %v", sc.url, err)
+			slog.Error("cannot forward wallbox OCPP CALL to upstream", "charge_point_id", r.id, "upstream", sc.url, "error", err)
 		}
 	}
 }
@@ -308,7 +422,12 @@ func (sc *serverConnection) run() {
 	for {
 		conn, _, err := sc.dial()
 		if err != nil {
-			log.Printf("upstream %q for wallbox %q unavailable: %v", sc.url, sc.room.id, err)
+			slog.Warn("upstream connection unavailable; retrying",
+				"upstream", sc.url,
+				"charge_point_id", sc.room.id,
+				"retry_in", 5*time.Second,
+				"error", err,
+			)
 			time.Sleep(5 * time.Second)
 			continue
 		}
@@ -316,16 +435,20 @@ func (sc *serverConnection) run() {
 		sc.connMu.Lock()
 		sc.conn = conn
 		sc.connMu.Unlock()
-		log.Printf("wallbox %q connected to upstream %q", sc.room.id, sc.url)
+		slog.Info("upstream connected", "upstream", sc.url, "charge_point_id", sc.room.id)
 
 		for {
 			_, data, err := conn.ReadMessage()
 			if err != nil {
-				log.Printf("upstream %q disconnected for wallbox %q: %v", sc.url, sc.room.id, err)
+				slog.Warn("upstream disconnected; reconnecting",
+					"upstream", sc.url,
+					"charge_point_id", sc.room.id,
+					"error", err,
+				)
 				break
 			}
 			if err := sc.handleMessage(data); err != nil {
-				log.Printf("upstream %q sent invalid message: %v", sc.url, err)
+				slog.Warn("upstream sent invalid OCPP message", "upstream", sc.url, "error", err)
 			}
 		}
 
@@ -370,6 +493,14 @@ func (sc *serverConnection) write(data []byte) error {
 	return conn.WriteMessage(websocket.TextMessage, data)
 }
 
+func (sc *serverConnection) writeCallError(messageID, code, description string) error {
+	frame, err := json.Marshal([]any{4, messageID, code, description, map[string]any{}})
+	if err != nil {
+		return err
+	}
+	return sc.write(frame)
+}
+
 // handleMessage interpreta i frame ricevuti da un Central System.
 // Una CALL viene riscritta con un nuovo ID prima di essere mostrata alla wallbox, mentre risposte e errori vengono rinviati alla sorgente appropriata.
 func (sc *serverConnection) handleMessage(data []byte) error {
@@ -392,24 +523,56 @@ func (sc *serverConnection) handleMessage(data []byte) error {
 
 	switch messageType {
 	case 2:
+		action := frameAction(frame)
+		slog.Debug("received OCPP CALL from upstream",
+			"charge_point_id", sc.room.id,
+			"upstream", sc.url,
+			"action", action,
+			"message_id", messageID,
+		)
+
+		// Mantiene una sola CALL dei Central System in attesa sulla wallbox.
+		sc.room.serverCallSlot <- struct{}{}
+
 		// Genera un ID locale: evita collisioni fra chiamate provenienti da server diversi.
 		outID := fmt.Sprintf("m%d", sc.room.nextCallID.Add(1))
 		frame[1], _ = json.Marshal(outID)
 		outData, err := json.Marshal(frame)
 		if err != nil {
+			<-sc.room.serverCallSlot
 			return err
 		}
-		sc.room.routeMu.Lock()
-		sc.room.pendingServerCalls[outID] = &pendingServerCall{
+		pending := &pendingServerCall{
 			target:     sc,
 			originalID: messageID,
+			action:     action,
+			slot:       sc.room.serverCallSlot,
 		}
+		sc.room.routeMu.Lock()
+		sc.room.pendingServerCalls[outID] = pending
 		sc.room.routeMu.Unlock()
+		slog.Debug("forwarding OCPP CALL to wallbox",
+			"charge_point_id", sc.room.id,
+			"upstream", sc.url,
+			"action", action,
+			"upstream_message_id", messageID,
+			"proxy_message_id", outID,
+		)
 		if err := sc.room.writeWallbox(outData); err != nil {
 			sc.room.routeMu.Lock()
 			delete(sc.room.pendingServerCalls, outID)
 			sc.room.routeMu.Unlock()
-			return err
+			pending.release()
+			slog.Error("cannot forward OCPP CALL to wallbox",
+				"charge_point_id", sc.room.id,
+				"upstream", sc.url,
+				"action", action,
+				"message_id", messageID,
+				"error", err,
+			)
+			if callErr := sc.writeCallError(messageID, "InternalError", "could not forward command to the Charge Point"); callErr != nil {
+				return fmt.Errorf("forwarding command failed (%v) and reporting CALLERROR failed: %w", err, callErr)
+			}
 		}
 	case 3, 4:
 		// Una risposta proveniente da un upstream viene usata solo se corrisponde a una CALL ancora attesa.
@@ -417,9 +580,21 @@ func (sc *serverConnection) handleMessage(data []byte) error {
 		if sc.room.pendingWallboxCalls[messageID] {
 			delete(sc.room.pendingWallboxCalls, messageID)
 			sc.room.routeMu.Unlock()
+			slog.Debug("received OCPP response to wallbox CALL",
+				"charge_point_id", sc.room.id,
+				"upstream", sc.url,
+				"message_id", messageID,
+				"message_type", messageType,
+			)
 			return sc.room.writeWallbox(data)
 		}
 		sc.room.routeMu.Unlock()
+		slog.Warn("received response from upstream for unknown wallbox CALL",
+			"charge_point_id", sc.room.id,
+			"upstream", sc.url,
+			"message_id", messageID,
+			"message_type", messageType,
+		)
 		return fmt.Errorf("response for unknown wallbox message id %q", messageID)
 	default:
 		return fmt.Errorf("unsupported message type %d", messageType)
